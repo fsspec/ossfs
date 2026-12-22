@@ -100,3 +100,194 @@ def test_strip_protocol():
     assert BaseOSSFileSystem._strip_protocol(address) == "/mybucket/myobject"
     address = "oss://mybucket/myobject"
     assert BaseOSSFileSystem._strip_protocol(address) == "/mybucket/myobject"
+
+
+@pytest.mark.parametrize(
+    "cache_kwargs",
+    [
+        {"use_listings_cache": False},
+        {"listings_expiry_time": 0},
+    ],
+)
+def test_ls_without_dircache_sync(mocker, cache_kwargs: Dict):
+    entries = [{"name": "bucket/dir/file.txt", "type": "file", "size": 3}]
+    bucket_obj = mocker.Mock(creation_date=0)
+    bucket_obj.name = "bucket"
+
+    fs = OSSFileSystem(
+        endpoint="http://oss-cn-hangzhou.aliyuncs.com",
+        key="k",
+        secret="s",
+        skip_instance_cache=True,
+        **cache_kwargs,
+    )
+    mocker.patch.object(fs, "_get_object_info_list", return_value=entries)
+    mocker.patch.object(fs, "_call_oss", return_value=[bucket_obj])
+
+    if "listings_expiry_time" in cache_kwargs:
+        clock = iter(float(i) for i in range(1, 100))
+        mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+        fs.dircache["bucket/dir"] = entries
+        fs.dircache[""] = [
+            {"name": "bucket", "type": "directory", "size": 0, "CreateTime": 0}
+        ]
+
+    assert fs.ls("bucket/", detail=False) == ["bucket/dir/file.txt"]
+    assert fs.ls("bucket/dir/", detail=False) == ["bucket/dir/file.txt"]
+    assert fs.find("bucket/", prefix="dir") == ["bucket/dir/file.txt"]
+    assert fs.ls("/", detail=False) == ["/bucket"]
+
+
+@pytest.mark.parametrize(
+    "cache_kwargs",
+    [
+        {"use_listings_cache": False},
+        {"listings_expiry_time": 0},
+    ],
+)
+def test_ls_and_isdir_without_dircache_async(mocker, cache_kwargs: Dict):
+    entries = [{"name": "bucket/dir/file.txt", "type": "file", "size": 3}]
+
+    async def fake_iterdir(*args, **kwargs):
+        for entry in entries:
+            yield entry
+
+    bucket_obj = mocker.Mock()
+    bucket_obj.name = "bucket"
+    list_buckets_result = mocker.Mock(buckets=[bucket_obj])
+
+    fs = AioOSSFileSystem(
+        endpoint="http://oss-cn-hangzhou.aliyuncs.com",
+        key="k",
+        secret="s",
+        skip_instance_cache=True,
+        **cache_kwargs,
+    )
+    mocker.patch.object(fs, "_iterdir", side_effect=fake_iterdir)
+    mocker.patch.object(
+        fs, "_call_oss", new_callable=mocker.AsyncMock, return_value=list_buckets_result
+    )
+
+    if "listings_expiry_time" in cache_kwargs:
+        clock = iter(float(i) for i in range(1, 100))
+        mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+        fs.dircache["bucket/dir"] = entries
+        fs.dircache[""] = [{"name": "bucket", "type": "directory", "size": 0}]
+
+    assert fs.ls("bucket/dir/", detail=False) == ["bucket/dir/file.txt"]
+    assert fs.ls("bucket/dir/", detail=False, refresh=True) == ["bucket/dir/file.txt"]
+    assert fs.ls("/", detail=False) == ["/bucket"]
+    assert fs.ls("/", detail=False, refresh=True) == ["/bucket"]
+    assert fs.isdir("bucket/dir") is True
+
+
+def test_dircache_expiry_race_and_cache_hits_sync(mocker):
+    entries = [{"name": "bucket/file.txt", "type": "file", "size": 3}]
+    cached_buckets = [
+        {"name": "bucket", "type": "directory", "size": 0, "CreateTime": 0}
+    ]
+    fs = OSSFileSystem(
+        endpoint="http://oss-cn-hangzhou.aliyuncs.com",
+        key="k",
+        secret="s",
+        skip_instance_cache=True,
+        listings_expiry_time=10,
+    )
+    get_list_mock = mocker.patch.object(
+        fs, "_get_object_info_list", side_effect=AssertionError("unexpected OSS call")
+    )
+    call_oss_mock = mocker.patch.object(
+        fs, "_call_oss", side_effect=AssertionError("unexpected OSS call")
+    )
+
+    # First tick seeds entry (100.0); second tick hits cache (105.0); third tick
+    # expires (120.0), triggering KeyError if __contains__ and __getitem__ both run.
+    clock = iter([100.0, 105.0, 120.0])
+    mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+    fs.dircache["bucket"] = entries
+    assert fs.ls("bucket/", detail=False) == ["bucket/file.txt"]
+
+    clock = iter([100.0, 105.0, 120.0])
+    mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+    fs.dircache[""] = cached_buckets
+    assert fs.ls("/", detail=False) == ["/bucket"]
+
+    clock = iter([100.0, 105.0, 120.0])
+    mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+    fs.dircache["empty"] = []
+    assert fs.ls("empty/", detail=False) == []
+
+    get_list_mock.assert_not_called()
+    call_oss_mock.assert_not_called()
+
+
+def test_dircache_expiry_race_and_cache_hits_async(mocker):
+    dir_entries = [{"name": "bucket/dir/file.txt", "type": "file", "size": 3}]
+    parent_entries = [
+        {"name": "bucket/sub", "type": "directory", "size": 0},
+        {"name": "bucket/file.txt", "type": "file", "size": 3},
+    ]
+    fs = AioOSSFileSystem(
+        endpoint="http://oss-cn-hangzhou.aliyuncs.com",
+        key="k",
+        secret="s",
+        skip_instance_cache=True,
+        listings_expiry_time=10,
+    )
+    iterdir_mock = mocker.patch.object(
+        fs, "_iterdir", side_effect=AssertionError("unexpected OSS call")
+    )
+    call_oss_mock = mocker.patch.object(
+        fs, "_call_oss", side_effect=AssertionError("unexpected OSS call")
+    )
+
+    # _ls_dir cache hit and expiry-between-check-and-read guard
+    clock = iter([100.0, 105.0, 120.0])
+    mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+    fs.dircache["bucket/dir"] = dir_entries
+    assert fs.ls("bucket/dir/", detail=False) == ["bucket/dir/file.txt"]
+
+    # _ls_dir empty cached listing
+    clock = iter([100.0, 105.0, 120.0])
+    mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+    fs.dircache["empty"] = []
+    assert fs.ls("empty/", detail=False) == []
+
+    # _ls_buckets cache hit and expiry-between-check-and-read guard
+    clock = iter([100.0, 105.0, 120.0])
+    mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+    fs.dircache[""] = [{"name": "bucket", "type": "directory", "size": 0}]
+    assert fs.ls("/", detail=False) == ["/bucket"]
+
+    # _isdir / _cache_result_analysis with cached norm_path (True and False)
+    clock = iter([100.0, 105.0, 120.0])
+    mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+    fs.dircache["bucket/dir"] = dir_entries
+    assert fs.isdir("bucket/dir") is True
+
+    clock = iter([100.0, 105.0, 120.0])
+    mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+    fs.dircache["bucket/self"] = [{"name": "bucket/self", "type": "file", "size": 1}]
+    assert fs.isdir("bucket/self") is False
+
+    # _isdir / _cache_result_analysis with cached parent (dir, file, and missing)
+    clock = iter([100.0] + [105.0] * 10)
+    mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+    fs.dircache["bucket"] = parent_entries
+    assert fs.isdir("bucket/sub") is True
+    assert fs.isdir("bucket/file.txt") is False
+    assert fs.isdir("bucket/missing") is False
+
+    # Parent expiry between __contains__ and __getitem__ in _isdir
+    clock = iter([100.0, 105.0, 105.0, 120.0, 120.0])
+    mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+    fs.dircache["bucket2"] = [{"name": "bucket2/sub", "type": "directory", "size": 0}]
+    assert fs.isdir("bucket2/sub") is True
+
+    # Neither path nor parent cached returns None from _cache_result_analysis
+    clock = iter([105.0, 105.0])
+    mocker.patch("fsspec.dircache.time.time", side_effect=lambda: next(clock))
+    assert fs._cache_result_analysis("bucket/uncached", "bucket_uncached") is None
+
+    iterdir_mock.assert_not_called()
+    call_oss_mock.assert_not_called()

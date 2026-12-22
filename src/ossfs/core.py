@@ -106,25 +106,25 @@ class OSSFileSystem(BaseOSSFileSystem):
         raise translate_oss_error(error) from error
 
     def _ls_bucket(self, connect_timeout: Optional[int]) -> List[Dict[str, Any]]:
-        if "" not in self.dircache:
-            results: List[Dict[str, Any]] = []
-            if isinstance(self._auth, AnonymousAuth):
-                logging.warning("cannot list buckets if not logged in")
-                return []
-            try:
-                for bucket in self._call_oss("BucketIterator", timeout=connect_timeout):
-                    result = {
-                        "name": bucket.name,
-                        "type": "directory",
-                        "size": 0,
-                        "CreateTime": bucket.creation_date,
-                    }
-                    results.append(result)
-            except oss2.exceptions.ClientError:
-                pass
-            self.dircache[""] = copy.deepcopy(results)
-        else:
-            results = self.dircache[""]
+        cached = self.dircache.get("")
+        if cached is not None:
+            return cached
+        results: List[Dict[str, Any]] = []
+        if isinstance(self._auth, AnonymousAuth):
+            logging.warning("cannot list buckets if not logged in")
+            return []
+        try:
+            for bucket in self._call_oss("BucketIterator", timeout=connect_timeout):
+                result = {
+                    "name": bucket.name,
+                    "type": "directory",
+                    "size": 0,
+                    "CreateTime": bucket.creation_date,
+                }
+                results.append(result)
+        except oss2.exceptions.ClientError:
+            pass
+        self.dircache[""] = copy.deepcopy(results)
         return results
 
     def _get_object_info_list(
@@ -161,25 +161,25 @@ class OSSFileSystem(BaseOSSFileSystem):
         **kwargs,
     ) -> List[Dict]:
         norm_path = path.strip("/")
-        if norm_path in self.dircache and not refresh and not prefix and delimiter:
-            return self.dircache[norm_path]
+        if not refresh and not prefix and delimiter:
+            cached = self.dircache.get(norm_path)
+            if cached is not None:
+                return cached
 
         logger.debug("Get directory listing page for %s", norm_path)
         bucket_name, key = self.split_path(norm_path)
         if not delimiter or prefix:
             if key:
                 prefix = f"{key}/{prefix}"
-        else:
-            if norm_path in self.dircache and not refresh:
-                return self.dircache[norm_path]
-            if key:
-                prefix = f"{key}/"
+        elif key:
+            prefix = f"{key}/"
 
         try:
-            self.dircache[norm_path] = self._get_object_info_list(
+            obj_info_list = self._get_object_info_list(
                 bucket_name, prefix, delimiter, connect_timeout
             )
-            return self.dircache[norm_path]
+            self.dircache[norm_path] = obj_info_list
+            return obj_info_list
         except oss2.exceptions.AccessDenied:
             return []
 

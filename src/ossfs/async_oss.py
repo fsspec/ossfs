@@ -171,8 +171,10 @@ class AioOSSFileSystem(BaseOSSFileSystem, AsyncFileSystem):
         prefix: str = "",
     ):
         norm_path = path.strip("/")
-        if norm_path in self.dircache and not refresh and not prefix and delimiter:
-            return self.dircache[norm_path]
+        if not refresh and not prefix and delimiter:
+            cached = self.dircache.get(norm_path)
+            if cached is not None:
+                return cached
         logger.debug("Get directory listing for %s", norm_path)
         bucket, key = self.split_path(norm_path)
         prefix = prefix or ""
@@ -217,26 +219,27 @@ class AioOSSFileSystem(BaseOSSFileSystem, AsyncFileSystem):
             yield data
 
     async def _ls_buckets(self, refresh: bool = False) -> List[Dict[str, Any]]:
-        if "" not in self.dircache or refresh:
-            if isinstance(self._auth, AnonymousAuth):
-                logging.warning("cannot list buckets if not logged in")
-                return []
-            results: List[Dict[str, Any]] = []
-            try:
-                files: ListBucketsResult = await self._call_oss("list_buckets")
-            except ClientError:
-                # listbucket permission missing
-                return []
-            file: SimplifiedBucketInfo
-            for file in files.buckets:
-                data: Dict[str, Any] = {}
-                data["name"] = file.name
-                data["size"] = 0
-                data["type"] = "directory"
-                results.append(data)
-            self.dircache[""] = results
-        else:
-            results = self.dircache[""]
+        if not refresh:
+            cached = self.dircache.get("")
+            if cached is not None:
+                return cached
+        if isinstance(self._auth, AnonymousAuth):
+            logging.warning("cannot list buckets if not logged in")
+            return []
+        results: List[Dict[str, Any]] = []
+        try:
+            files: ListBucketsResult = await self._call_oss("list_buckets")
+        except ClientError:
+            # listbucket permission missing
+            return []
+        file: SimplifiedBucketInfo
+        for file in files.buckets:
+            data: Dict[str, Any] = {}
+            data["name"] = file.name
+            data["size"] = 0
+            data["type"] = "directory"
+            results.append(data)
+        self.dircache[""] = results
         return results
 
     @async_prettify_info_result
@@ -336,20 +339,21 @@ class AioOSSFileSystem(BaseOSSFileSystem, AsyncFileSystem):
                     }
         raise FileNotFoundError(path)
 
-    def _cache_result_analysis(self, norm_path: str, parent: str) -> bool:
-        if norm_path in self.dircache:
-            for file_info in self.dircache[norm_path]:
-                # For files the dircache can contain itself.
-                # If it contains anything other than itself it is a directory.
-                if file_info["name"] != norm_path:
-                    return True
-            return False
+    def _cache_result_analysis(self, norm_path: str, parent: str) -> Optional[bool]:
+        cached_dir = self.dircache.get(norm_path)
+        if cached_dir is not None:
+            # For files the dircache can contain itself.
+            # If it contains anything other than itself it is a directory.
+            return any(file_info["name"] != norm_path for file_info in cached_dir)
 
-        for file_info in self.dircache[parent]:
-            if file_info["name"] == norm_path:
-                # If we find ourselves return whether we are a directory
-                return file_info["type"] == "directory"
-        return False
+        cached_parent = self.dircache.get(parent)
+        if cached_parent is not None:
+            for file_info in cached_parent:
+                if file_info["name"] == norm_path:
+                    # If we find ourselves return whether we are a directory
+                    return file_info["type"] == "directory"
+            return False
+        return None
 
     async def _isdir(self, path: str) -> bool:
         norm_path = self._strip_protocol(path).strip("/")
@@ -363,8 +367,9 @@ class AioOSSFileSystem(BaseOSSFileSystem, AsyncFileSystem):
             return False
 
         parent = self._parent(norm_path)
-        if norm_path in self.dircache or parent in self.dircache:
-            return self._cache_result_analysis(norm_path, parent)
+        cached_result = self._cache_result_analysis(norm_path, parent)
+        if cached_result is not None:
+            return cached_result
 
         # This only returns things within the path and NOT the path object itself
         try:
